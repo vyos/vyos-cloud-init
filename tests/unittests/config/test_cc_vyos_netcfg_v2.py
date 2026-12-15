@@ -71,3 +71,74 @@ class TestVyosNetcfgV2(CiTestCase):
             store["hardware"],
         )
         save.assert_called_once_with(store)
+
+
+# set-name values VyOS can not give an ethernet card
+UNUSABLE_NETCFG = {
+    "version": 2,
+    "ethernets": {
+        "eth1": {
+            "match": {"macaddress": "52:54:00:aa:bb:01"},
+            "set-name": "lan1",
+            "addresses": ["10.0.0.1/24"],
+        },
+        "guest": {
+            "match": {"macaddress": "52:54:00:aa:bb:02"},
+            "set-name": "wan",
+        },
+    },
+    "bonds": {"bond0": {"interfaces": ["eth1", "guest"]}},
+    "vlans": {
+        "v100": {"id": 100, "link": "eth1"},
+        "v200": {"id": 200, "link": "guest"},
+    },
+}
+
+
+class TestVyosNetcfgV2UnusableName(CiTestCase):
+    @mock.patch("cloudinit.config.cc_vyos.config_net_v2_vlan")
+    @mock.patch("cloudinit.config.cc_vyos.config_net_v2_bond")
+    @mock.patch("cloudinit.config.cc_vyos.config_net_v2_ethernet")
+    def test_id_used_when_set_name_unusable(self, ethernet, bond, vlan):
+        cc_vyos.set_config_interfaces_v2(mock.Mock(), UNUSABLE_NETCFG)
+
+        self.assertEqual(
+            ["eth1"], [call.args[1] for call in ethernet.call_args_list]
+        )
+        self.assertEqual(["eth1"], bond.call_args.args[2]["interfaces"])
+        # v200 sits on an entry with no usable name and is left out
+        self.assertEqual(
+            [("v100", "eth1")],
+            [
+                (call.args[1], call.args[2]["link"])
+                for call in vlan.call_args_list
+            ],
+        )
+
+    def test_vlan_over_unknown_parent_is_skipped(self):
+        config = mock.Mock()
+
+        cc_vyos.config_net_v2_vlan(
+            config, "v100", {"id": 100, "link": "lan1"}
+        )
+
+        config.set.assert_not_called()
+
+    @mock.patch("cloudinit.config.cc_vyos.save_store", create=True)
+    @mock.patch("cloudinit.config.cc_vyos.load_store", create=True)
+    @mock.patch("cloudinit.config.cc_vyos.discover_devices", create=True)
+    def test_mapping_skips_unusable_name(self, devices, load, save):
+        devices.return_value = [
+            {"mac": "52:54:00:aa:bb:01", "key": "ID_NET_NAME_SLOT=ens4"},
+            {"mac": "52:54:00:aa:bb:02", "key": "ID_NET_NAME_SLOT=ens5"},
+        ]
+        store = {"interfaces": {}, "hardware": {}}
+        load.return_value = store
+        save.return_value = True
+
+        cc_vyos.record_interface_mapping(UNUSABLE_NETCFG)
+
+        self.assertEqual(
+            {"eth1": "ID_NET_NAME_SLOT=ens4"}, store["interfaces"]
+        )
+        self.assertEqual({"eth1": "52:54:00:aa:bb:01"}, store["hardware"])

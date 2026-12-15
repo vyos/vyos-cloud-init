@@ -938,7 +938,11 @@ def config_net_v2_vlan(config, iface_name: str, iface_config: dict) -> None:
         'bond': 'bonding'
     }
     # find interface type
-    iface_type = interface_type_detect[vlan_link.rstrip('1234567890')]
+    iface_type = interface_type_detect.get(vlan_link.rstrip('1234567890'))
+    if not iface_type:
+        logger.error("Skipping VLAN {}: unsupported parent {}".format(
+            iface_name, vlan_link))
+        return
     # create an interface
     config.set(['interfaces', iface_type, vlan_link, 'vif', vlan_id])
     config.set_tag(['interfaces', iface_type])
@@ -953,11 +957,38 @@ def config_net_v2_ethernet(config, iface_name: str,
     config_net_v2_common(config, 'ethernet', iface_name, iface_config)
 
 
+# the naming pass of vyos-1x gives an ethernet card no name but ethN - any
+# other name ends up in the config while the card never carries it
+_ETHERNET_NAME = re.compile(r'eth[0-9]+')
+
+
 # a netplan ID is only a label once the entry matches on hardware - the
-# interface is called whatever set-name says
+# interface is called whatever set-name says, unless VyOS cannot apply that
+# name. Entries with no usable name at all map to None.
 def _v2_ethernet_names(netcfg: dict) -> dict:
-    return {iface_id: iface_config.get('set-name') or iface_id
-            for iface_id, iface_config in netcfg.get('ethernets', {}).items()}
+    names = {}
+    for iface_id, iface_config in netcfg.get('ethernets', {}).items():
+        set_name = iface_config.get('set-name')
+        name = next((candidate for candidate in (set_name, iface_id)
+                     if candidate and _ETHERNET_NAME.fullmatch(candidate)),
+                    None)
+        if name is None:
+            logger.warning(
+                "Skipping ethernet {}: neither it nor set-name {} is a name "
+                "VyOS can give an ethernet interface".format(
+                    iface_id, set_name))
+        elif set_name and name != set_name:
+            logger.warning(
+                "Ignoring set-name {} of {}: not a name VyOS can give an "
+                "ethernet interface".format(set_name, iface_id))
+        names[iface_id] = name
+    return names
+
+
+def _v2_members(names: dict, iface_config: dict) -> list:
+    members = (names.get(member, member)
+               for member in iface_config.get('interfaces', []))
+    return [member for member in members if member]
 
 
 # configure interface from networking config version 2
@@ -966,23 +997,24 @@ def set_config_interfaces_v2(config, netcfg: dict) -> None:
         "Configuring network using Cloud-init networking config version 2")
     names = _v2_ethernet_names(netcfg)
     for iface_id, iface_config in netcfg.get('ethernets', {}).items():
-        config_net_v2_ethernet(config, names[iface_id], iface_config)
+        if names[iface_id]:
+            config_net_v2_ethernet(config, names[iface_id], iface_config)
     # members and VLAN parents are referred to by ID, not by name
     for iface_name, iface_config in netcfg.get('bonds', {}).items():
-        iface_config = dict(iface_config, interfaces=[
-            names.get(member, member)
-            for member in iface_config.get('interfaces', [])])
+        iface_config = dict(iface_config,
+                            interfaces=_v2_members(names, iface_config))
         config_net_v2_bond(config, iface_name, iface_config)
     for iface_name, iface_config in netcfg.get('bridges', {}).items():
-        iface_config = dict(iface_config, interfaces=[
-            names.get(member, member)
-            for member in iface_config.get('interfaces', [])])
+        iface_config = dict(iface_config,
+                            interfaces=_v2_members(names, iface_config))
         config_net_v2_bridge(config, iface_name, iface_config)
     for iface_name, iface_config in netcfg.get('vlans', {}).items():
-        if 'link' in iface_config:
-            link = iface_config['link']
-            iface_config = dict(iface_config, link=names.get(link, link))
-        config_net_v2_vlan(config, iface_name, iface_config)
+        link = names.get(iface_config.get('link'), iface_config.get('link'))
+        if not link:
+            logger.error("Skipping VLAN {}: no usable parent interface".format(
+                iface_name))
+            continue
+        config_net_v2_vlan(config, iface_name, dict(iface_config, link=link))
 
 
 # record the names the cloud gave its NICs
@@ -1005,7 +1037,7 @@ def record_interface_mapping(netcfg: dict) -> None:
         names = _v2_ethernet_names(netcfg)
         for iface_id, iface_config in netcfg.get('ethernets', {}).items():
             mac = iface_config.get('match', {}).get('macaddress')
-            if mac:
+            if mac and names[iface_id]:
                 bindings[names[iface_id]] = mac.lower()
 
     if not bindings:
